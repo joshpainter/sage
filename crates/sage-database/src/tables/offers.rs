@@ -347,19 +347,22 @@ async fn offers(
     }
 
     if let Some(asset_id) = asset_id {
-        // Check membership only for matching offers, even for assets like XCH that
-        // appear in nearly every expired offer. An offer can have the asset on both sides.
-        query.push(
-            " AND EXISTS (
-                SELECT 1 FROM offer_assets
-                WHERE offer_id = offers.id AND asset_id = (SELECT id FROM assets WHERE hash = ",
-        );
-        query.push_bind(asset_id.to_vec()).push("))");
+        // Start from the status index when polling active offers, or from the asset
+        // index across all statuses. Both return an offer once if it has the asset twice.
+        if status.is_some() {
+            query.push(" AND EXISTS (SELECT 1 FROM offer_assets WHERE offer_id = offers.id AND ");
+        } else {
+            query.push(" AND id IN (SELECT offer_id FROM offer_assets WHERE ");
+        }
+        query
+            .push("asset_id = (SELECT id FROM assets WHERE hash = ")
+            .push_bind(asset_id.to_vec())
+            .push("))");
     }
 
-    query.push(" ORDER BY inserted_timestamp DESC");
+    query.push(" ORDER BY inserted_timestamp DESC, id ASC");
     let rows = query.build().fetch_all(conn).await?;
-    rows.iter()
+    rows.into_iter()
         .map(|row| {
             Ok(OfferRow {
                 offer_id: row.try_get::<Vec<u8>, _>("hash")?.convert()?,
@@ -732,6 +735,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_lookups_keep_insertion_order_within_a_second() -> anyhow::Result<()> {
+        let db = setup().await;
+        let offer_id = Bytes32::new([5; 32]);
+        let mut tx = db.tx().await?;
+        tx.insert_offer(OfferRow {
+            offer_id,
+            encoded_offer: "offer5".to_string(),
+            expiration_height: Some(1234),
+            expiration_timestamp: None,
+            fee: 500,
+            status: OfferStatus::Active,
+            inserted_timestamp: 300, // Same second as offer 3, which has a timestamp deadline.
+        })
+        .await?;
+        tx.insert_offer_asset(offer_id, SPACE, 1, 0, false).await?;
+        tx.commit().await?;
+
+        let active = Some(OfferStatus::Active);
+        for rows in [
+            db.offers(active).await?,
+            db.offers_for_asset(SPACE, active).await?,
+        ] {
+            let ids: Vec<_> = rows.iter().map(|row| row.offer_id[0]).collect();
+            assert_eq!(ids, [3, 5, 1]);
+            assert_eq!(rows[1].fee, 500);
+            assert_eq!(rows[1].expiration_height, Some(1234));
+            assert_eq!(rows[1].expiration_timestamp, None);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn active_lookups_skip_expired_history() -> anyhow::Result<()> {
         let db = setup().await;
         sqlx::query(
@@ -769,6 +804,7 @@ mod tests {
         assert_eq!(rows[0].expiration_timestamp, Some(5000));
         assert_eq!(db.offers(active).await?.len(), 2);
         assert!(db.offers(Some(OfferStatus::Pending)).await?.is_empty());
+        assert_eq!(db.offers_for_asset(PURE, None).await?.len(), 2);
         let page = OffersPageParams {
             status: active,
             limit: Some(1),
